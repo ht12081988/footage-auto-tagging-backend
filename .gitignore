@@ -109,6 +109,7 @@ celerybeat.pid
 
 # Environments
 .env
+*.env
 .venv
 env/
 venv/
@@ -133,6 +134,11 @@ venv.bak/
 # Local downloads and temporary data
 uploads/
 hf_cache/
+models/
+pretrained_model/
+CTR-GCN/
+*.db
+*.mp4
 
 # Log files
 *.log

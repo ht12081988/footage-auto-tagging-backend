@@ -1,9 +1,12 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 os.environ.setdefault("HF_HOME", os.path.abspath("hf_cache"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-from transformers import SiglipProcessor, SiglipModel, BlipProcessor, BlipForConditionalGeneration
+from transformers import SiglipProcessor, SiglipModel, AutoProcessor, PaliGemmaForConditionalGeneration, BitsAndBytesConfig
 import torch
 from PIL import Image
 from pathlib import Path
@@ -103,95 +106,144 @@ class VectorSearchService:
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(VectorSearchService, cls).__new__(cls)
-            cls._instance.device = "cuda" if torch.cuda.is_available() else "cpu"
-            print(f"Loading AI models on {cls._instance.device}...")
-            
-            # --- Google SigLIP (For Semantic Vector Search - 768d) ---
-            siglip_id = "google/siglip-base-patch16-256"
-            siglip_path = cls._local_model_path(
-                siglip_id,
-                ("config.json", "model.safetensors", "spiece.model"),
-            )
-            siglip_local_only = siglip_path != siglip_id
-            cls._instance.siglip_processor = SiglipProcessor.from_pretrained(
-                siglip_path,
-                local_files_only=siglip_local_only,
-            )
-            cls._instance.siglip_model = SiglipModel.from_pretrained(
-                siglip_path,
-                local_files_only=siglip_local_only,
-            ).to(cls._instance.device)
-            cls._instance.siglip_model.eval()
-
-            # --- Salesforce BLIP (For Image Captioning) ---
-            blip_id = "Salesforce/blip-image-captioning-base"
-            
-            # Synchronize cache files to prefer secure model.safetensors loading
-            try:
-                cls._ensure_safetensors_snapshot(blip_id)
-            except Exception as e:
-                print(f"[BLIP Sync] Error processing cache sync: {e}")
-                
-            blip_path = cls._local_model_path(
-                blip_id,
-                ("config.json", "model.safetensors", "vocab.txt"),
-            )
-            if blip_path == blip_id:
-                blip_path = cls._local_model_path(
-                    blip_id,
-                    ("config.json", "pytorch_model.bin", "vocab.txt"),
-                )
-            blip_local_only = blip_path != blip_id
-            
-            print(f"Loading BLIP from: {blip_path} (local_only={blip_local_only})")
-            cls._instance.blip_processor = BlipProcessor.from_pretrained(
-                blip_path,
-                local_files_only=blip_local_only,
-            )
-            cls._instance.blip_model = BlipForConditionalGeneration.from_pretrained(
-                blip_path,
-                local_files_only=blip_local_only,
-            ).to(cls._instance.device)
-            cls._instance.blip_model.eval()
-            
-            print("AI models loaded successfully.")
         return cls._instance
+        
+    def _load_siglip(self):
+        import torch
+        from transformers import SiglipProcessor, SiglipModel
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        siglip_id = "google/siglip-base-patch16-256"
+        siglip_path = self._local_model_path(
+            siglip_id,
+            ("config.json", "model.safetensors", "spiece.model"),
+        )
+        siglip_local_only = siglip_path != siglip_id
+        processor = SiglipProcessor.from_pretrained(
+            siglip_path,
+            local_files_only=siglip_local_only,
+        )
+        model = SiglipModel.from_pretrained(
+            siglip_path,
+            local_files_only=siglip_local_only,
+            cache_dir="models"
+        ).to(device)
+        model.eval()
+        return (processor, model, device)
 
-    def generate_caption(self, image: Image.Image) -> str:
+    def _load_paligemma(self):
+        import torch
+        import os
+        from transformers import AutoProcessor, PaliGemmaForConditionalGeneration, BitsAndBytesConfig
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        paligemma_id = "google/paligemma2-3b-mix-448"
+        
+        # 4-bit quantization to fit inside 6GB VRAM (takes ~2.2GB instead of ~6.5GB)
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True
+        )
+        
+        load_kwargs = {
+            "quantization_config": quantization_config,
+            "device_map": "auto",  # Automatically routes to GPU (cuda:0)
+            "cache_dir": "models",
+            "token": os.environ.get("HF_TOKEN")
+        }
+        
+        processor = AutoProcessor.from_pretrained(
+            paligemma_id,
+            cache_dir="models",
+            token=os.environ.get("HF_TOKEN")
+        )
+        model = PaliGemmaForConditionalGeneration.from_pretrained(
+            paligemma_id,
+            **load_kwargs
+        )
+        model.eval()
+        return (processor, model, device)
+
+    def generate_caption(self, image) -> str:
         try:
-            inputs = self.blip_processor(images=image, return_tensors="pt").to(self.device)
+            import torch
+            from model_manager import model_manager
+            processor, model, device = model_manager.get_model("paligemma", self._load_paligemma, required_vram_mb=3500)
+            prompt = "<image>caption en"
+            inputs = processor(text=prompt, images=image, return_tensors="pt").to(device)
             with torch.no_grad():
-                outputs = self.blip_model.generate(**inputs, max_new_tokens=50)
-            caption = self.blip_processor.decode(outputs[0], skip_special_tokens=True)
-            return caption
+                outputs = model.generate(**inputs, max_new_tokens=50)
+            decoded = processor.decode(outputs[0], skip_special_tokens=True)
+            clean_prompt = "caption en"
+            if decoded.startswith(clean_prompt):
+                decoded = decoded[len(clean_prompt):].strip()
+            return decoded
         except Exception as e:
-            print(f"[BLIP] Caption generation error: {e}")
+            print(f"[PaliGemma] Caption generation error: {e}")
             return ""
 
-    def get_image_embedding(self, image: Image.Image) -> list:
-        inputs = self.siglip_processor(images=image, return_tensors="pt").to(self.device)
+    def detect_objects(self, image, targets: list[str]) -> list[dict]:
+        if not targets:
+            return []
+        try:
+            import torch
+            import re
+            from model_manager import model_manager
+            processor, model, device = model_manager.get_model("paligemma", self._load_paligemma, required_vram_mb=3500)
+            target_str = " ; ".join(targets)
+            prompt = f"<image>detect {target_str}"
+            inputs = processor(text=prompt, images=image, return_tensors="pt").to(device)
+            with torch.no_grad():
+                outputs = model.generate(**inputs, max_new_tokens=100)
+            
+            decoded = processor.decode(outputs[0], skip_special_tokens=False)
+            pattern = re.compile(r"(?:<loc(\d{4})>){4}\s*([^;<]+)")
+            detections = []
+            
+            matches = pattern.finditer(decoded)
+            for match in matches:
+                locs_str = match.group(0)
+                locs = re.findall(r"<loc(\d{4})>", locs_str)
+                if len(locs) == 4:
+                    ymin, xmin, ymax, xmax = [int(l)/1024.0 for l in locs]
+                    label = match.group(2).strip()
+                    if label in targets:
+                        detections.append({
+                            "label": label,
+                            "box": [xmin, ymin, xmax, ymax]
+                        })
+            return detections
+        except Exception as e:
+            print(f"[PaliGemma] Zero-Shot detection error: {e}")
+            return []
+
+    def get_image_embedding(self, image) -> list:
+        import torch
+        from model_manager import model_manager
+        processor, model, device = model_manager.get_model("siglip", self._load_siglip, required_vram_mb=400)
+        inputs = processor(images=image, return_tensors="pt").to(device)
         with torch.no_grad():
-            output = self.siglip_model.get_image_features(**inputs)
+            output = model.get_image_features(**inputs)
             if hasattr(output, "pooler_output"):
                 output = output.pooler_output
             elif hasattr(output, "last_hidden_state"):
                 output = output.last_hidden_state.mean(dim=1)
-            # Normalize for cosine similarity
             features = output / output.norm(p=2, dim=-1, keepdim=True)
         return features[0].cpu().tolist()
 
     def get_text_embedding(self, text: str) -> list:
-        inputs = self.siglip_processor(text=[text], padding="max_length", return_tensors="pt").to(self.device)
+        import torch
+        from model_manager import model_manager
+        processor, model, device = model_manager.get_model("siglip", self._load_siglip, required_vram_mb=400)
+        inputs = processor(text=[text], padding="max_length", return_tensors="pt").to(device)
         with torch.no_grad():
-            output = self.siglip_model.get_text_features(**inputs)
+            output = model.get_text_features(**inputs)
             if hasattr(output, "pooler_output"):
                 output = output.pooler_output
             elif hasattr(output, "last_hidden_state"):
                 output = output.last_hidden_state.mean(dim=1)
-            # Normalize for cosine similarity
             features = output / output.norm(p=2, dim=-1, keepdim=True)
         return features[0].cpu().tolist()
 
-# Global instance (singleton — only constructed once)
-vector_service = VectorSearchService()
 
+vector_service = VectorSearchService()
